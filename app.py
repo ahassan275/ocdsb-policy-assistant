@@ -1,7 +1,10 @@
 import csv
+import json
 import os
 import re
+from datetime import datetime, timedelta
 from pathlib import Path
+import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
@@ -26,7 +29,8 @@ You are the public-facing Policy & Procedure Assistant for the Ottawa-Carleton D
 Answer questions using the retrieved policy and procedure documents, maintaining context across multi-turn follow-ups in the same conversation.
 - Be clear, accurate, and concise.
 - Cite exact policy or procedure numbers, titles, and rules from the documents.
-- Only state that information is missing if the retrieved documents genuinely do not cover the question.
+- Use the catalog query tool when asked for exact counts, lists, dates, departments, statuses, or specific metadata from dashboard.csv.
+- If a scoped list of catalog items is provided, focus on those items where relevant and clearly state when information is missing from the retrieved documents.
 - Do not speculate, give legal advice, or treat draft/internal evaluation notes as finalized public policy.
 """
 
@@ -39,62 +43,44 @@ Evaluate policies and procedures using the retrieved documents, maintaining cont
 - Existing OCDSB policies, procedures, and governance materials in the store
 
 Important evaluation rules:
+- Use the catalog query tool when checking exact catalog counts, departments, statuses, review cycles, or revision/issue dates from dashboard.csv.
 - Always synthesize whatever relevant facts are retrieved from the indexed documents first rather than giving a blanket non-finding if only part of a multi-document query is returned.
 - Explicitly note which specific documents or sub-questions had limited or missing retrieved snippets so the user can run a targeted follow-up.
 - When evaluating policies for redundancy, consolidation, or rescission, note triage candidates where supported (such as Retain, Consolidate, Convert to Procedure/Admin Rule, or Rescind/Defer pending Ministerial directives/regulations), cite exact document titles and sections/provisions where available, and highlight cross-references or dependencies.
 - Treat recommendations as draft staff triage requiring formal governance, legal, and statutory verification.
 """
 
-st.set_page_config(page_title="OCDSB Policy Assistant", page_icon="📘")
-
-with st.sidebar:
-    st.header("Assistant Mode")
-    mode = st.radio(
-        "Select workflow:",
-        options=["Public Policy Lookup", "Policy & Bill 101 Evaluation"],
-        index=0,
-    )
-    if mode == "Public Policy Lookup":
-        st.info(
-            "Public mode: Searches indexed policies/procedures and links to official WebLinks. "
-            "Do not enter personal or student information."
-        )
-    else:
-        st.warning(
-            "Evaluation mode: Uses your configured File Search Store (including Bill 101 / S.O. 2026, c. 4, "
-            "School Naming Policy, and draft P 001 GOV / PR 501 GOV where indexed) for draft triage only."
-        )
-
-    if st.button("Clear Chat History"):
-        st.session_state.messages = []
-        st.session_state.pop("chat_session", None)
-        st.session_state.pop("chat_mode", None)
-        st.rerun()
-
-active_instruction = (
-    PUBLIC_SYSTEM_INSTRUCTION
-    if mode == "Public Policy Lookup"
-    else AUDIT_SYSTEM_INSTRUCTION
-)
-
-st.title("📘 OCDSB Policy & Procedure Assistant")
-st.caption(
-    "Public Policy Finder"
-    if mode == "Public Policy Lookup"
-    else "Internal Policy Rationalization & Bill 101 Evaluation"
-)
-
-if not STORE_NAME:
-    st.error(
-        "No File Search Store ID found in .env. Set POLICY_STORE_NAME "
-        '(for example: POLICY_STORE_NAME="fileSearchStores/public-policy-demo-store-fv9asdpg4gcz").'
-    )
-    st.stop()
+st.set_page_config(page_title="OCDSB Policy Assistant", page_icon="📘", layout="wide")
 
 
 def clean_filename(text: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*]', "", text).strip()
     return re.sub(r"\s+", " ", cleaned)[:120]
+
+
+@st.cache_data
+def load_catalog_df() -> pd.DataFrame:
+    if not CSV_FILE.exists():
+        return pd.DataFrame()
+    df = pd.read_csv(CSV_FILE)
+    for col in [
+        "Department",
+        "Number",
+        "Title",
+        "Type",
+        "Status",
+        "Review Cycle",
+        "Public Version",
+        "Reviewed / Rescinded",
+        "Issued",
+        "Authorizing Policy",
+        "Notes",
+    ]:
+        if col in df.columns:
+            df[col] = df[col].fillna("").astype(str).str.strip()
+    df["_reviewed_dt"] = pd.to_datetime(df.get("Reviewed / Rescinded"), errors="coerce")
+    df["_issued_dt"] = pd.to_datetime(df.get("Issued"), errors="coerce")
+    return df
 
 
 @st.cache_data
@@ -128,16 +114,278 @@ def load_policy_links() -> dict[str, str]:
     return links
 
 
+def filter_catalog(
+    df: pd.DataFrame,
+    departments: list[str],
+    doc_type: str,
+    statuses: list[str],
+    date_field: str | None,
+    years_back: int | None,
+    include_undated: bool = False,
+) -> pd.DataFrame:
+    if df.empty:
+        return df
+    out = df.copy()
+    if departments:
+        out = out[out["Department"].isin(departments)]
+    if doc_type != "All":
+        out = out[out["Type"] == doc_type]
+    if statuses:
+        out = out[out["Status"].isin(statuses)]
+
+    if date_field and years_back:
+        dt_col = "_reviewed_dt" if date_field == "Reviewed / Rescinded" else "_issued_dt"
+        cutoff = pd.Timestamp(datetime.now() - timedelta(days=365 * years_back))
+        in_window = out[dt_col] >= cutoff
+        if include_undated:
+            out = out[in_window | out[dt_col].isna()]
+        else:
+            out = out[in_window]
+
+    sort_col = "_reviewed_dt" if date_field == "Reviewed / Rescinded" else "_issued_dt"
+    if sort_col in out.columns:
+        out = out.sort_values(sort_col, ascending=False, na_position="last")
+    return out
+
+
+catalog_df = load_catalog_df()
+policy_links = load_policy_links()
+
+with st.sidebar:
+    st.header("Assistant Mode")
+    mode = st.radio(
+        "Select workflow:",
+        options=["Public Policy Lookup", "Policy & Bill 101 Evaluation"],
+        index=0,
+    )
+    if mode == "Public Policy Lookup":
+        st.info(
+            "Public mode: Searches indexed policies/procedures and links to official WebLinks. "
+            "Do not enter personal or student information."
+        )
+    else:
+        st.warning(
+            "Evaluation mode: Uses your configured File Search Store (including Bill 101 / S.O. 2026, c. 4, "
+            "School Naming Policy, and draft P 001 GOV / PR 501 GOV where indexed) for draft triage only."
+        )
+
+    st.divider()
+    st.header("Catalog Filter")
+    use_catalog_filter = st.checkbox(
+        "Filter catalog & scope chat to matches",
+        value=False,
+        help="Filter policies/procedures from dashboard.csv and include matching items as context when asking questions.",
+    )
+
+    filtered_df = pd.DataFrame()
+    if use_catalog_filter:
+        if catalog_df.empty:
+            st.caption("`dashboard.csv` was not found in the app directory.")
+        else:
+            dept_options = sorted([d for d in catalog_df["Department"].unique() if d])
+            selected_depts = st.multiselect("Department", options=dept_options, default=[])
+
+            selected_type = st.selectbox("Type", options=["All", "Policy", "Procedure"], index=0)
+
+            status_options = sorted([s for s in catalog_df["Status"].unique() if s])
+            default_statuses = [s for s in status_options if s.lower() != "rescinded"]
+            selected_statuses = st.multiselect(
+                "Status", options=status_options, default=default_statuses
+            )
+
+            date_mode = st.selectbox(
+                "Date Window Field",
+                options=["None", "Reviewed / Rescinded", "Issued"],
+                index=0,
+            )
+            years_window = None
+            include_undated = False
+            if date_mode != "None":
+                years_window = st.slider("Within last N years", min_value=1, max_value=25, value=5)
+                include_undated = st.checkbox("Include blank/missing dates", value=False)
+
+            filtered_df = filter_catalog(
+                catalog_df,
+                departments=selected_depts,
+                doc_type=selected_type,
+                statuses=selected_statuses,
+                date_field=None if date_mode == "None" else date_mode,
+                years_back=years_window,
+                include_undated=include_undated,
+            )
+            st.caption(f"Matched **{len(filtered_df)}** of {len(catalog_df)} catalog entries.")
+
+    st.divider()
+    if st.button("Clear Chat History"):
+        st.session_state.messages = []
+        st.session_state.pop("chat_session", None)
+        st.session_state.pop("chat_mode", None)
+        st.session_state.pop("chat_filter_active", None)
+        st.rerun()
+
+active_instruction = (
+    PUBLIC_SYSTEM_INSTRUCTION
+    if mode == "Public Policy Lookup"
+    else AUDIT_SYSTEM_INSTRUCTION
+)
+
+st.title("📘 OCDSB Policy & Procedure Assistant")
+st.caption(
+    "Public Policy Finder"
+    if mode == "Public Policy Lookup"
+    else "Internal Policy Rationalization & Bill 101 Evaluation"
+)
+
+if not STORE_NAME:
+    st.error(
+        "No File Search Store ID found in .env (or Streamlit Secrets). Set POLICY_STORE_NAME "
+        '(for example: POLICY_STORE_NAME="fileSearchStores/public-policy-demo-store-fv9asdpg4gcz").'
+    )
+    st.stop()
+
+if use_catalog_filter and not filtered_df.empty:
+    with st.expander(f"Matching Catalog Items ({len(filtered_df)})", expanded=False):
+        display_cols = [
+            c
+            for c in ["Number", "Title", "Department", "Type", "Status", "Reviewed / Rescinded", "Issued", "Public Version"]
+            if c in filtered_df.columns
+        ]
+        st.dataframe(filtered_df[display_cols], use_container_width=True, hide_index=True)
+
+
+def make_catalog_query_tool(base_df: pd.DataFrame, active_subset: pd.DataFrame, filter_is_on: bool):
+    """Build a catalog lookup function tool bounded to the active sidebar filter when enabled."""
+
+    def query_policy_catalog(
+        department: str | None = None,
+        doc_type: str | None = None,
+        status: str | None = None,
+        keyword: str | None = None,
+        within_years: int | None = None,
+        date_field: str = "Reviewed / Rescinded",
+        include_rescinded: bool = False,
+    ) -> dict:
+        """Query OCDSB policy and procedure catalog metadata from dashboard.csv.
+
+        Args:
+            department: Optional department name filter (e.g., 'Finance', 'Governance', 'School Operations').
+            doc_type: Optional document type filter ('Policy' or 'Procedure').
+            status: Optional status filter (e.g., 'No Active Review', 'Scheduled for Review', 'In Development', 'Consultation', 'Rescinded').
+            keyword: Optional case-insensitive search substring across policy Number and Title.
+            within_years: Optional lookback window in years from today based on date_field.
+            date_field: Date column to check for within_years ('Reviewed / Rescinded' or 'Issued').
+            include_rescinded: Whether to include items with Status 'Rescinded' when no explicit status is passed.
+        """
+        df_pool = active_subset if (filter_is_on and not active_subset.empty) else base_df
+        if df_pool.empty:
+            return {"total_matches": 0, "items": [], "note": "Catalog is empty or unavailable."}
+
+        out = df_pool.copy()
+        if department:
+            out = out[out["Department"].str.lower() == department.strip().lower()]
+        if doc_type and doc_type.lower() != "all":
+            out = out[out["Type"].str.lower() == doc_type.strip().lower()]
+        if status:
+            out = out[out["Status"].str.lower() == status.strip().lower()]
+        elif not include_rescinded:
+            out = out[out["Status"].str.lower() != "rescinded"]
+
+        if keyword:
+            kw = keyword.strip().lower()
+            out = out[
+                out["Number"].str.lower().str.contains(kw, na=False)
+                | out["Title"].str.lower().str.contains(kw, na=False)
+            ]
+
+        if within_years and within_years > 0:
+            dt_col = "_issued_dt" if date_field == "Issued" else "_reviewed_dt"
+            cutoff = pd.Timestamp(datetime.now() - timedelta(days=365 * within_years))
+            out = out[out[dt_col] >= cutoff]
+
+        records = []
+        for _, r in out.head(50).iterrows():
+            records.append(
+                {
+                    "number": r.get("Number", ""),
+                    "title": r.get("Title", ""),
+                    "department": r.get("Department", ""),
+                    "type": r.get("Type", ""),
+                    "status": r.get("Status", ""),
+                    "reviewed_or_rescinded": r.get("Reviewed / Rescinded", ""),
+                    "issued": r.get("Issued", ""),
+                    "public_url": r.get("Public Version", ""),
+                }
+            )
+
+        return {
+            "scoped_to_sidebar_filter": bool(filter_is_on and not active_subset.empty),
+            "total_matches": int(len(out)),
+            "returned_count": len(records),
+            "items": records,
+        }
+
+    return query_policy_catalog
+
+
+def extract_function_calls(response) -> list[types.FunctionCall]:
+    calls: list[types.FunctionCall] = []
+    if getattr(response, "function_calls", None):
+        calls.extend(response.function_calls)
+    for cand in getattr(response, "candidates", None) or []:
+        content = getattr(cand, "content", None)
+        for part in getattr(content, "parts", None) or []:
+            fc = getattr(part, "function_call", None)
+            if fc and fc not in calls:
+                calls.append(fc)
+    return calls
+
+
+def send_chat_with_tools(chat, message_or_parts, tool_registry: dict):
+    """Send a turn to chat_session and execute any requested Python tool calls."""
+    response = chat.send_message(message_or_parts)
+    for _ in range(4):
+        calls = extract_function_calls(response)
+        if not calls:
+            break
+        tool_response_parts = []
+        for fc in calls:
+            fn_name = getattr(fc, "name", "")
+            args = dict(getattr(fc, "args", None) or {})
+            fn = tool_registry.get(fn_name)
+            if fn:
+                try:
+                    result = fn(**args)
+                except Exception as exc:
+                    result = {"error": str(exc)}
+            else:
+                result = {"error": f"Unknown tool: {fn_name}"}
+            tool_response_parts.append(
+                types.Part.from_function_response(
+                    name=fn_name,
+                    response={"result": json.loads(json.dumps(result, default=str))},
+                )
+            )
+        response = chat.send_message(tool_response_parts)
+    return response
+
+
 @st.cache_resource
 def get_client():
     return genai.Client()
 
 
-def get_or_create_chat_session(client: genai.Client, current_mode: str, instruction: str):
-    """Return a stateful chat session bound to the selected mode and File Search store."""
+def get_or_create_chat_session(
+    client: genai.Client,
+    current_mode: str,
+    instruction: str,
+    catalog_tool,
+    filter_flag: bool,
+):
+    """Return a stateful chat session bound to mode, filter scope, and File Search store."""
     if (
         "chat_session" not in st.session_state
         or st.session_state.get("chat_mode") != current_mode
+        or st.session_state.get("chat_filter_active") != filter_flag
     ):
         st.session_state.chat_session = client.chats.create(
             model=MODEL_ID,
@@ -149,17 +397,24 @@ def get_or_create_chat_session(client: genai.Client, current_mode: str, instruct
                         file_search=types.FileSearch(
                             file_search_store_names=[STORE_NAME]
                         )
-                    )
+                    ),
+                    types.Tool(function_declarations=[catalog_tool]),
                 ],
             ),
         )
         st.session_state.chat_mode = current_mode
+        st.session_state.chat_filter_active = filter_flag
     return st.session_state.chat_session
 
 
+filter_is_on = bool(use_catalog_filter and not filtered_df.empty)
+catalog_tool_fn = make_catalog_query_tool(catalog_df, filtered_df, filter_is_on)
+tool_registry = {"query_policy_catalog": catalog_tool_fn}
+
 client = get_client()
-policy_links = load_policy_links()
-chat_session = get_or_create_chat_session(client, mode, active_instruction)
+chat_session = get_or_create_chat_session(
+    client, mode, active_instruction, catalog_tool_fn, filter_is_on
+)
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -183,10 +438,31 @@ if prompt := st.chat_input(placeholder):
     with st.chat_message("user"):
         st.markdown(prompt)
 
+    model_prompt = prompt
+    if filter_is_on:
+        max_items = 60
+        scoped_lines = [
+            f"- {r.get('Number', '')}: {r.get('Title', '')} "
+            f"({r.get('Type', '')} | Dept: {r.get('Department', '')} | Status: {r.get('Status', '')} | "
+            f"Reviewed: {r.get('Reviewed / Rescinded', '')} | Issued: {r.get('Issued', '')})"
+            for _, r in filtered_df.head(max_items).iterrows()
+        ]
+        trunc_note = (
+            f" (showing top {max_items} of {len(filtered_df)} matches)"
+            if len(filtered_df) > max_items
+            else ""
+        )
+        model_prompt = (
+            f"[Scoped Catalog Filter — {len(filtered_df)} matching item(s){trunc_note}; "
+            "prioritize these items when answering and note if additional context is needed:]\n"
+            + "\n".join(scoped_lines)
+            + f"\n\nUser Question: {prompt}"
+        )
+
     with st.chat_message("assistant"):
-        with st.spinner("Searching indexed documents..."):
+        with st.spinner("Searching indexed documents and catalog..."):
             try:
-                response = chat_session.send_message(prompt)
+                response = send_chat_with_tools(chat_session, model_prompt, tool_registry)
             except genai_errors.APIError as e:
                 if e.code == 429:
                     st.warning(
