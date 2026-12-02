@@ -369,6 +369,43 @@ def send_chat_with_tools(chat, message_or_parts, tool_registry: dict):
     return response
 
 
+def send_with_file_search_fallback(
+    client: genai.Client,
+    current_mode: str,
+    instruction: str,
+    catalog_tool,
+    filter_flag: bool,
+    model_prompt: str,
+    tool_registry: dict,
+):
+    """Try chat with File Search + catalog tool; if the API rejects combining them on the model, fall back cleanly."""
+    chat = get_or_create_chat_session(
+        client, current_mode, instruction, catalog_tool, filter_flag, force_catalog_only=False
+    )
+    try:
+        return send_chat_with_tools(chat, model_prompt, tool_registry)
+    except genai_errors.APIError as exc:
+        if exc.code == 400 and "function" in str(exc).lower():
+            # Fallback 1: File Search only (without function calling)
+            st.session_state.chat_session = client.chats.create(
+                model=MODEL_ID,
+                config=types.GenerateContentConfig(
+                    system_instruction=instruction,
+                    temperature=0.1,
+                    tools=[
+                        types.Tool(
+                            file_search=types.FileSearch(
+                                file_search_store_names=[STORE_NAME]
+                            )
+                        )
+                    ],
+                ),
+            )
+            st.session_state.chat_session_key = f"{current_mode}|{filter_flag}|filesearch_only"
+            return st.session_state.chat_session.send_message(model_prompt)
+        raise
+
+
 @st.cache_resource
 def get_client():
     return genai.Client()
@@ -380,30 +417,41 @@ def get_or_create_chat_session(
     instruction: str,
     catalog_tool,
     filter_flag: bool,
+    force_catalog_only: bool = False,
 ):
     """Return a stateful chat session bound to mode, filter scope, and File Search store."""
+    session_key = f"{current_mode}|{filter_flag}|{force_catalog_only}"
     if (
         "chat_session" not in st.session_state
-        or st.session_state.get("chat_mode") != current_mode
-        or st.session_state.get("chat_filter_active") != filter_flag
+        or st.session_state.get("chat_session_key") != session_key
     ):
+        tools_list = (
+            [catalog_tool]
+            if force_catalog_only
+            else [
+                types.Tool(
+                    file_search=types.FileSearch(
+                        file_search_store_names=[STORE_NAME]
+                    )
+                ),
+                catalog_tool,
+            ]
+        )
+        tool_cfg = (
+            types.ToolConfig(include_server_side_tool_invocations=True)
+            if not force_catalog_only
+            else None
+        )
         st.session_state.chat_session = client.chats.create(
             model=MODEL_ID,
             config=types.GenerateContentConfig(
                 system_instruction=instruction,
                 temperature=0.1,
-                tools=[
-                    types.Tool(
-                        file_search=types.FileSearch(
-                            file_search_store_names=[STORE_NAME]
-                        )
-                    ),
-                    catalog_tool,
-                ],
+                tools=tools_list,
+                tool_config=tool_cfg,
             ),
         )
-        st.session_state.chat_mode = current_mode
-        st.session_state.chat_filter_active = filter_flag
+        st.session_state.chat_session_key = session_key
     return st.session_state.chat_session
 
 
@@ -413,7 +461,7 @@ tool_registry = {"query_policy_catalog": catalog_tool_fn}
 
 client = get_client()
 chat_session = get_or_create_chat_session(
-    client, mode, active_instruction, catalog_tool_fn, filter_is_on
+    client, mode, active_instruction, catalog_tool_fn, filter_is_on, force_catalog_only=False
 )
 
 if "messages" not in st.session_state:
@@ -462,7 +510,9 @@ if prompt := st.chat_input(placeholder):
     with st.chat_message("assistant"):
         with st.spinner("Searching indexed documents and catalog..."):
             try:
-                response = send_chat_with_tools(chat_session, model_prompt, tool_registry)
+                response = send_with_file_search_fallback(
+                    client, mode, active_instruction, catalog_tool_fn, filter_is_on, model_prompt, tool_registry
+                )
             except genai_errors.APIError as e:
                 if e.code == 429:
                     st.warning(
