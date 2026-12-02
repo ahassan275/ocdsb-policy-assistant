@@ -341,7 +341,7 @@ def extract_function_calls(response) -> list[types.FunctionCall]:
 
 
 def send_chat_with_tools(chat, message_or_parts, tool_registry: dict):
-    """Send a turn to chat_session and execute any requested Python tool calls."""
+    """Send a turn to chat_session and execute any pending Python tool calls if not already handled."""
     response = chat.send_message(message_or_parts)
     for _ in range(4):
         calls = extract_function_calls(response)
@@ -398,7 +398,7 @@ def get_or_create_chat_session(
                             file_search_store_names=[STORE_NAME]
                         )
                     ),
-                    types.Tool(function_declarations=[catalog_tool]),
+                    catalog_tool,
                 ],
             ),
         )
