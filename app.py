@@ -17,10 +17,13 @@ STORE_NAME = (
     or os.getenv("PUBLIC_STORE_NAME")
 )
 CSV_FILE = Path("dashboard.csv")
+SCHOOL_NAMING_POLICY_URL = (
+    "https://www.ontario.ca/document/education-ontario-policy-and-program-direction/school-naming-policy"
+)
 
 PUBLIC_SYSTEM_INSTRUCTION = """
 You are the public-facing Policy & Procedure Assistant for the Ottawa-Carleton District School Board (OCDSB).
-Answer questions using the retrieved policy and procedure documents.
+Answer questions using the retrieved policy and procedure documents, maintaining context across multi-turn follow-ups in the same conversation.
 - Be clear, accurate, and concise.
 - Cite exact policy or procedure numbers, titles, and rules from the documents.
 - Only state that information is missing if the retrieved documents genuinely do not cover the question.
@@ -29,9 +32,10 @@ Answer questions using the retrieved policy and procedure documents.
 
 AUDIT_SYSTEM_INSTRUCTION = """
 You are an internal Policy Rationalization & Legislative Alignment Assistant supporting OCDSB policy review.
-Evaluate policies and procedures using the retrieved documents, including:
+Evaluate policies and procedures using the retrieved documents, maintaining context across multi-turn follow-ups in the same conversation, including:
 - Draft Policy P 001 GOV (Policy and Procedure Management) and draft Procedure PR 501 GOV (Policy Development and Management)
 - Bill 101, Putting Student Achievement First Act, 2026 (S.O. 2026, c. 4) and related Education Act / regulatory provisions
+- Provincial directives and regulations such as the School Naming Policy (Education Act s. 174, O. Reg. 244/26)
 - Existing OCDSB policies, procedures, and governance materials in the store
 
 Important evaluation rules:
@@ -57,12 +61,14 @@ with st.sidebar:
         )
     else:
         st.warning(
-            "Evaluation mode: Uses your configured File Search Store (including Bill 101 / S.O. 2026, c. 4 "
-            "and draft P 001 GOV / PR 501 GOV where indexed) for draft triage only."
+            "Evaluation mode: Uses your configured File Search Store (including Bill 101 / S.O. 2026, c. 4, "
+            "School Naming Policy, and draft P 001 GOV / PR 501 GOV where indexed) for draft triage only."
         )
 
     if st.button("Clear Chat History"):
         st.session_state.messages = []
+        st.session_state.pop("chat_session", None)
+        st.session_state.pop("chat_mode", None)
         st.rerun()
 
 active_instruction = (
@@ -94,7 +100,9 @@ def clean_filename(text: str) -> str:
 @st.cache_data
 def load_policy_links() -> dict[str, str]:
     """Map indexed filenames and policy numbers from dashboard.csv to public WebLink URLs."""
-    links: dict[str, str] = {}
+    links: dict[str, str] = {
+        "school naming policy": SCHOOL_NAMING_POLICY_URL,
+    }
     if not CSV_FILE.exists():
         return links
 
@@ -125,8 +133,33 @@ def get_client():
     return genai.Client()
 
 
+def get_or_create_chat_session(client: genai.Client, current_mode: str, instruction: str):
+    """Return a stateful chat session bound to the selected mode and File Search store."""
+    if (
+        "chat_session" not in st.session_state
+        or st.session_state.get("chat_mode") != current_mode
+    ):
+        st.session_state.chat_session = client.chats.create(
+            model=MODEL_ID,
+            config=types.GenerateContentConfig(
+                system_instruction=instruction,
+                temperature=0.1,
+                tools=[
+                    types.Tool(
+                        file_search=types.FileSearch(
+                            file_search_store_names=[STORE_NAME]
+                        )
+                    )
+                ],
+            ),
+        )
+        st.session_state.chat_mode = current_mode
+    return st.session_state.chat_session
+
+
 client = get_client()
 policy_links = load_policy_links()
+chat_session = get_or_create_chat_session(client, mode, active_instruction)
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -142,7 +175,7 @@ for msg in st.session_state.messages:
 placeholder = (
     "Ask a question about OCDSB policies and procedures..."
     if mode == "Public Policy Lookup"
-    else "Ask to evaluate 1-2 policies against P 001 GOV, PR 501 GOV, or Bill 101..."
+    else "Ask to evaluate 1-2 policies against P 001 GOV, PR 501 GOV, School Naming, or Bill 101..."
 )
 
 if prompt := st.chat_input(placeholder):
@@ -153,26 +186,13 @@ if prompt := st.chat_input(placeholder):
     with st.chat_message("assistant"):
         with st.spinner("Searching indexed documents..."):
             try:
-                response = client.models.generate_content(
-                    model=MODEL_ID,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=active_instruction,
-                        temperature=0.1,
-                        tools=[
-                            types.Tool(
-                                file_search=types.FileSearch(
-                                    file_search_store_names=[STORE_NAME]
-                                )
-                            )
-                        ],
-                    ),
-                )
+                response = chat_session.send_message(prompt)
             except genai_errors.APIError as e:
                 if e.code == 429:
                     st.warning(
                         "Rate or quota limit reached while searching/embedding (`429 RESOURCE_EXHAUSTED`). "
-                        "Wait 1–2 minutes and try a shorter prompt, or check your API quota/billing in Google AI Studio."
+                        "Wait 1–2 minutes and try a shorter prompt or click Clear Chat History, or check your "
+                        "API quota/billing in Google AI Studio."
                     )
                     st.stop()
                 raise
@@ -201,6 +221,8 @@ if prompt := st.chat_input(placeholder):
                             if m:
                                 norm_num = re.sub(r"\s+", " ", m.group(1)).strip().lower()
                                 url = policy_links.get(norm_num)
+                        if not url and "school naming policy" in title.lower():
+                            url = policy_links.get("school naming policy")
 
                         display_title = f"[**{title}**]({url})" if url else f"**{title}**"
                         label = f"{display_title}{preview}"
