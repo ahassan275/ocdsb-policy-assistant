@@ -2,12 +2,13 @@ import csv
 import os
 import re
 from pathlib import Path
-from pydantic import BaseModel
-import streamlit as st
+
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
+from pydantic import BaseModel
+import streamlit as st
 
 load_dotenv()
 
@@ -288,13 +289,13 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
     st.divider()
-    if st.button("Clear Chat", width="stretch"):
+    if st.button("Clear Chat", use_container_width=True):
         st.session_state.messages = []
         st.session_state.pop("public_chat_session", None)
         st.rerun()
 
 if LOGO_FILE.exists():
-    st.image(str(LOGO_FILE), width=360, alt="Ottawa-Carleton District School Board logo")
+    st.image(str(LOGO_FILE), width=360)
 
 st.markdown(
     f"""
