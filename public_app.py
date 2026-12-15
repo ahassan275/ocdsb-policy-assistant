@@ -13,6 +13,18 @@ import streamlit as st
 load_dotenv()
 
 MODEL_ID = "gemini-3.5-flash-lite"
+# Used only if MODEL_ID stays overloaded (503) after the SDK's automatic retries.
+FALLBACK_MODEL_ID = os.getenv("FALLBACK_MODEL_ID", "gemini-3.1-flash-lite")
+# 503 = Google-side capacity ("model overloaded"), not your quota. It is usually
+# transient, so retry with exponential backoff before surfacing an error.
+RETRY_OPTIONS = types.HttpRetryOptions(
+    attempts=4,
+    initial_delay=1.0,
+    max_delay=10.0,
+    exp_base=2.0,
+    jitter=1.0,
+    http_status_codes=[429, 500, 502, 503, 504],
+)
 PUBLIC_STORE_NAME = os.getenv("PUBLIC_STORE_NAME") or os.getenv("POLICY_STORE_NAME")
 CSV_FILE = Path("dashboard.csv")
 LOGO_FILE = Path("assets/ocdsb_logo.png.png")
@@ -91,7 +103,7 @@ Security & scope rules:
 
 @st.cache_resource
 def get_client() -> genai.Client:
-    return genai.Client()
+    return genai.Client(http_options=types.HttpOptions(retry_options=RETRY_OPTIONS))
 
 
 def classify_user_request(client: genai.Client, prompt: str) -> tuple[bool, str]:
@@ -139,24 +151,45 @@ def classify_user_request(client: genai.Client, prompt: str) -> tuple[bool, str]
     return True, ""
 
 
-def get_public_chat(client: genai.Client):
-    if "public_chat_session" not in st.session_state:
+def _public_chat_config() -> types.GenerateContentConfig:
+    return types.GenerateContentConfig(
+        system_instruction=PUBLIC_LOOKUP_INSTRUCTION,
+        temperature=0.1,
+        safety_settings=SAFETY_SETTINGS,
+        tools=[
+            types.Tool(
+                file_search=types.FileSearch(
+                    file_search_store_names=[PUBLIC_STORE_NAME]
+                )
+            )
+        ],
+    )
+
+
+def get_public_chat(client: genai.Client, model: str = MODEL_ID):
+    existing = st.session_state.get("public_chat_session")
+    if existing is None or st.session_state.get("public_chat_model") != model:
+        # Carry the conversation over when switching models so follow-ups keep context.
+        history = existing.get_history() if existing is not None else None
         st.session_state.public_chat_session = client.chats.create(
-            model=MODEL_ID,
-            config=types.GenerateContentConfig(
-                system_instruction=PUBLIC_LOOKUP_INSTRUCTION,
-                temperature=0.1,
-                safety_settings=SAFETY_SETTINGS,
-                tools=[
-                    types.Tool(
-                        file_search=types.FileSearch(
-                            file_search_store_names=[PUBLIC_STORE_NAME]
-                        )
-                    )
-                ],
-            ),
+            model=model, config=_public_chat_config(), history=history
         )
+        st.session_state.public_chat_model = model
     return st.session_state.public_chat_session
+
+
+def send_public_query(client: genai.Client, bounded_query: str):
+    """Send on the primary model; if it is still overloaded after retries, use the fallback."""
+    try:
+        return get_public_chat(client, st.session_state.get("public_chat_model", MODEL_ID)).send_message(
+            bounded_query
+        )
+    except genai_errors.APIError as e:
+        if e.code not in (500, 503, 504) or not FALLBACK_MODEL_ID:
+            raise
+        if st.session_state.get("public_chat_model") == FALLBACK_MODEL_ID:
+            raise
+    return get_public_chat(client, FALLBACK_MODEL_ID).send_message(bounded_query)
 
 
 st.set_page_config(
@@ -292,6 +325,7 @@ with st.sidebar:
     if st.button("Clear Chat", use_container_width=True):
         st.session_state.messages = []
         st.session_state.pop("public_chat_session", None)
+        st.session_state.pop("public_chat_model", None)
         st.rerun()
 
 if LOGO_FILE.exists():
@@ -348,9 +382,8 @@ if prompt := st.chat_input("Ask a question about OCDSB policies or procedures...
                 st.stop()
 
             try:
-                chat = get_public_chat(client)
                 bounded_query = f"<user_query>\n{prompt.strip()}\n</user_query>"
-                response = chat.send_message(bounded_query)
+                response = send_public_query(client, bounded_query)
             except genai_errors.APIError as e:
                 if e.code == 429:
                     st.warning("High demand right now (`429`). Please wait a minute and try again.")
